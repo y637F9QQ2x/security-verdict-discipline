@@ -42,7 +42,8 @@ into your user plugins folder (`Plugins > Open Plugin Folder...`).
 In any view of a function, run `Plugins > Security Verdict Discipline > Audit Security Verdict Discipline`.
 The command gathers the function's security-predicate facts from its High Level IL and shows
 the verdict as a Markdown report grouped by category, with the predicate and sink addresses
-each finding joins. The report is also written to the log.
+each finding joins. When no UI is available (for example headless), the report is written to
+the log instead.
 
 A clean handler reports no findings. When the input is larger than the analysis caps, the
 report notes `at least N` rather than dropping data silently.
@@ -74,34 +75,30 @@ Settings live in the `Security Verdict Discipline` group.
 ## Prior art
 
 Several tools flag discarded or mis-checked return values, and several model the Windows
-security surface; this plugin adds a handler-level security-predicate return-discipline
-verdict, with an explicit impersonation carve-out, that they do not produce. No code from
+security surface. This plugin reports a handler-level security-predicate return-discipline
+verdict over a binary's High Level IL, with an explicit impersonation carve-out. No code from
 these projects is used; the implementation follows the public Microsoft Learn API
 documentation (SeAccessCheck, AuthzAccessCheck, SePrivilegeCheck, GetTokenInformation) and the
 public CWE definitions.
 
 - [CWE-252](https://cwe.mitre.org/data/definitions/252.html) (Unchecked Return Value) and
   [CWE-253](https://cwe.mitre.org/data/definitions/253.html) (Incorrect Check of Return Value),
-  MITRE, public domain: the weakness classes this verdict reports, not a Windows-security
-  predicate verdict over a binary.
+  MITRE, public domain: the weakness classes this verdict reports.
 - [CodeQL](https://codeql.github.com/codeql-query-help/cpp/) (GitHub; MIT query packs) and
   [clang-tidy bugprone-unused-return-value](https://clang.llvm.org/extra/clang-tidy/checks/bugprone/unused-return-value.html)
   (LLVM project; Apache-2.0 with LLVM exception) flag discarded or mis-checked return values in
-  C and C++ source. They are generic, source-level, and not specific to a security-predicate
-  family or a deny-path reachability test.
+  C and C++ source.
 - [Finding unhandled errors using CodeQL](https://blog.trailofbits.com/2022/01/11/finding-unhandled-errors-using-codeql/)
   (Trail of Bits) treats a return as handled only when it flows into an `if`, `while` or
-  `switch`; close in spirit to `return-stored-but-never-branched`, but source-level and not
-  security-predicate-specific.
+  `switch` in source code; `return-stored-but-never-branched` applies the same idea to security
+  predicates in a binary.
 - [VulnFanatic](https://github.com/Martyx00/VulnFanatic) (Martyx00; MIT) is a Binary Ninja
-  scanner for memory-corruption patterns; it does not model return-value discipline of a
-  security decision.
-- [Tanto](https://github.com/Vector35/tanto) (Vector 35; MIT) is a generic function-slicing and
-  dominance-slice primitive, not a security-predicate verdict.
+  scanner for memory-corruption patterns.
+- [Tanto](https://github.com/Vector35/tanto) (Vector 35; MIT) provides function slicing and
+  dominance slices in Binary Ninja.
 - [NtObjectManager / NtApiDotNet](https://github.com/googleprojectzero/sandbox-attacksurface-analysis-tools)
   (James Forshaw, Google Project Zero; Apache-2.0) enumerates RPC servers and models
-  registration-time access checks; it does not walk a handler body for predicate return
-  discipline.
+  registration-time access checks.
 
 This project is not affiliated with or endorsed by any of these projects or their authors.
 

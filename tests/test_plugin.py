@@ -129,3 +129,17 @@ def test_impersonation_calls_are_not_classified_as_predicates():
     func = view.add_function(0x1000, "RpcHandler", bn.HighLevelILFunction(root=root))
     report = plugin.audit_discipline(view, func).report
     assert report.clean is True  # the impersonation API is carved out, so no predicate, no finding
+
+
+def test_audit_logs_the_verdict_rows_when_report_off():
+    # With showReport off, the verdict itself (category, predicate and sink) goes to the log,
+    # not only a count line.
+    plugin.register()
+    bn.Settings.values["security_verdict_discipline.showReport"] = False
+    view, func = _function_with_issue()
+    report = plugin.audit_discipline(view, func).report
+    assert report is not None and report.rows
+    logged = "\n".join(bn.logs("info"))
+    for row in report.rows:
+        assert row.category in logged
+        assert f"predicate={row.predicate:#x}" in logged

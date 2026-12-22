@@ -152,14 +152,17 @@ def normalize(name: object) -> str:
     """A callee name reduced to its bare identifier, lowercased.
 
     ``combase.dll!CoImpersonateClient`` -> ``coimpersonateclient``;
-    ``__imp_SeAccessCheck`` -> ``seaccesscheck``; ``Ns::EqualSid`` -> ``equalsid``.
+    ``__imp_SeAccessCheck`` -> ``seaccesscheck``; ``Ns::EqualSid`` -> ``equalsid``.  An x86
+    ``@`` decoration keeps the identifier before it: ``_SeAccessCheck@40`` (stdcall) and
+    ``@Fn@8`` (fastcall) -> ``seaccesscheck`` and ``fn``.
     """
     text = str(name or "")
-    for sep in ("::", "@", "!"):
+    for sep in ("::", "!"):
         text = text.split(sep)[-1]
+    text = text.strip().lstrip("@").split("@")[0]
     text = text.strip().lstrip("_")
     while text.startswith(("imp_", "hint_")):
-        text = text.split("_", 1)[1]
+        text = text.split("_", 1)[1].lstrip("_")
     return text.lower()
 
 

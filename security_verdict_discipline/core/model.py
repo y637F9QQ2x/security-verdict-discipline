@@ -35,6 +35,7 @@ __all__ = (
     "MAX_DOMINANCE",
     "MAX_LABEL",
     "MAX_MESSAGE",
+    "MAX_NOTES",
     "MAX_REACH",
     "MAX_ROWS",
     "MAX_SITES",
@@ -145,6 +146,8 @@ MAX_LABEL = 256
 """Longest callee label accepted from outside."""
 MAX_MESSAGE = 4096
 """Longest verdict-row message."""
+MAX_NOTES = 1 << 8
+"""Most caller-supplied truncation notes read from one handler (see :func:`parse_handler`)."""
 MAX_WORK = 1 << 21
 """Ceiling on the dominance-reach expansion and the verdict walk one analysis performs.
 
@@ -389,7 +392,16 @@ _SITE_FIELDS = frozenset(
     {"kind", "addr", "family", "return_used", "return_branched", "return_known", "label"}
 )
 _DENY_FIELDS = frozenset({"predicate", "reaches"})
-_HANDLER_FIELDS = frozenset({"sites", "dominance", "deny_reach"})
+_HANDLER_FIELDS = frozenset({"sites", "dominance", "deny_reach", "truncated"})
+
+
+def _field_list(keys: object) -> str:
+    """The unknown keys of a mapping as text; a non-str key is shown by its ``repr``.
+
+    Mapping keys need not be strings (the orchestrator passes plain dicts, not only JSON), and
+    joining or sorting mixed key types would raise ``TypeError`` instead of :class:`ParseError`.
+    """
+    return ", ".join(sorted(key if isinstance(key, str) else repr(key) for key in keys))  # type: ignore[union-attr]
 
 
 def _require_mapping(value: object, where: str) -> Mapping[str, Any]:
@@ -402,7 +414,7 @@ def _parse_site(raw: object, where: str) -> Site:
     data = _require_mapping(raw, where)
     unknown = set(data) - _SITE_FIELDS
     if unknown:
-        raise ParseError(f"unknown field(s) {', '.join(sorted(unknown))}", where)
+        raise ParseError(f"unknown field(s) {_field_list(unknown)}", where)
     if "kind" not in data:
         raise ParseError("missing 'kind'", where)
     if "addr" not in data:
@@ -430,7 +442,7 @@ def _parse_deny(raw: object, where: str, truncated: List[str], aggregate: Dict[s
     data = _require_mapping(raw, where)
     unknown = set(data) - _DENY_FIELDS
     if unknown:
-        raise ParseError(f"unknown field(s) {', '.join(sorted(unknown))}", where)
+        raise ParseError(f"unknown field(s) {_field_list(unknown)}", where)
     if "predicate" not in data:
         raise ParseError("missing 'predicate'", where)
     reaches_raw = data.get("reaches", [])
@@ -461,18 +473,37 @@ def _bounded(items: object, cap: int, where: str) -> Tuple[list, Optional[str]]:
     return sequence, None
 
 
+def _parse_notes(raw: object, truncated: List[str]) -> None:
+    """Append the caller's own truncation notes (for example an adapter walk cap) to ``truncated``."""
+    notes, note = _bounded(raw, MAX_NOTES, "truncated")
+    for index, item in enumerate(notes):
+        where = f"truncated[{index}]"
+        if not isinstance(item, str):
+            raise ParseError(f"must be a str, not {type(item).__name__}", where)
+        if not item or len(item) > MAX_MESSAGE or any(ch in item for ch in "\x00\r\n"):
+            raise ParseError(f"must be a single line of 1 to {MAX_MESSAGE} characters", where)
+        truncated.append(item)
+    if note:
+        truncated.append(note)
+
+
 def parse_handler(raw: object) -> Handler:
     """Validate and normalize the supplied handler facts into a :class:`Handler`.
 
     Raises :class:`~.errors.ParseError` on any malformed input.  Over-long lists are truncated
     to the documented caps and recorded in :attr:`Handler.truncated` (never dropped silently).
-    Missing ``sites``, ``dominance`` or ``deny_reach`` default to empty.
+    Missing ``sites``, ``dominance`` or ``deny_reach`` default to empty.  An optional
+    ``truncated`` list of single-line notes lets the caller report its own caps (for example a
+    walk that stopped at a node or depth limit); they are kept in :attr:`Handler.truncated`, so
+    such a report is never ``clean``.
     """
     data = _require_mapping(raw, "handler")
     unknown = set(data) - _HANDLER_FIELDS
     if unknown:
-        raise ParseError(f"unknown field(s) {', '.join(sorted(unknown))}", "handler")
+        raise ParseError(f"unknown field(s) {_field_list(unknown)}", "handler")
     truncated: List[str] = []
+    if "truncated" in data:
+        _parse_notes(data["truncated"], truncated)
 
     sites_raw, note = _bounded(data.get("sites", []), MAX_SITES, "sites")
     if note:

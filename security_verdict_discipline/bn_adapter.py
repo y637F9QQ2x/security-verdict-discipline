@@ -9,8 +9,9 @@ The collection is deliberately conservative: dominance is read from the structur
 IL (a statement dominates the statements that follow it in its block and everything beneath
 them; a branch or loop body does not dominate code outside it), and a sink counts as reachable
 on the deny path only when the gating branch cannot be shown to stop the failure case (neither
-arm returns), so a reported row is backed by control flow that always holds.  Limitations are
-listed in the README.
+arm returns or otherwise exits) and the sink follows that branch rather than sitting in one of
+its arms, so a reported row is backed by structured control flow.  Limitations are listed in
+the README.
 """
 
 from __future__ import annotations
@@ -94,6 +95,13 @@ def classify_site(name: object) -> Optional[Tuple[str, str]]:
 
 
 _CALL_OPS = ("HLIL_CALL", "HLIL_TAILCALL")
+#: Statements that leave the current arm instead of falling through to the code after it: a
+#: return, a tail call, a call to a noreturn function, an unreachable marker, a goto to an error
+#: label, and a loop ``break``/``continue``.  Treating any of them as stopping the failure case
+#: can only under-report a deny-path sink, which is the documented safe direction.
+_EXIT_OPS = ("HLIL_RET", "HLIL_TAILCALL", "HLIL_NORET", "HLIL_UNREACHABLE", "HLIL_GOTO", "HLIL_BREAK", "HLIL_CONTINUE")
+#: Control-flow nodes whose ``condition`` operand is a branch and whose other operands are statements.
+_CONTROL_OPS = ("HLIL_IF", "HLIL_WHILE", "HLIL_DO_WHILE", "HLIL_FOR", "HLIL_SWITCH")
 
 
 def _op_name(node: Any) -> str:
@@ -197,17 +205,53 @@ def _var_identity(var: Any) -> Optional[Tuple[int, int, int]]:
         return None
 
 
-def _vars_in(node: Any, depth: int = 0) -> List[Tuple[int, int, int]]:
+def _vars_in(node: Any, depth: int = 0, walker: Optional["_Walker"] = None) -> List[Tuple[int, int, int]]:
+    """The variables read under ``node``; with ``walker``, each node visited spends its budget."""
     found: List[Tuple[int, int, int]] = []
     if node is None or depth > MAX_DEPTH:
         return found
+    if walker is not None:
+        if walker.over_budget():
+            return found
+        walker.nodes += 1
     if _op_name(node) == "HLIL_VAR":
         identity = _var_identity(getattr(node, "var", None))
         if identity is not None:
             found.append(identity)
     for _role, child in _children(node):
-        found.extend(_vars_in(child, depth + 1))
+        found.extend(_vars_in(child, depth + 1, walker))
     return found
+
+
+def _slot(parent: Any, child: Any) -> str:
+    """Where ``child`` sits in ``parent``: ``"statement"``, ``"condition"`` or ``"expression"``.
+
+    A child of a ``BLOCK``, an arm or body of an ``if``/loop/``switch`` and a ``case`` body is a
+    statement, so its value is discarded.  The ``condition`` operand of a control-flow node is a
+    branch.  Anything else is a sub-expression whose value is consumed by ``parent``.  Children
+    are matched with ``==`` (the real API compares instructions by expression index); when the
+    child cannot be found among the operands it is treated as a condition, which suppresses a
+    finding rather than inventing one.
+    """
+    op = _op_name(parent)
+    if op == "HLIL_BLOCK":
+        return "statement"
+    if op not in _CONTROL_OPS and op != "HLIL_CASE":
+        return "expression"
+    role = None
+    for name, item in _children(parent):
+        try:
+            same = bool(item == child)
+        except Exception:
+            same = False
+        if same:
+            role = name
+            break
+    if role is None or role == "condition":
+        return "condition"
+    if op == "HLIL_CASE" and role != "body":
+        return "expression"
+    return "statement"
 
 
 class _Walker:
@@ -222,25 +266,40 @@ class _Walker:
         self.if_condition_vars: Set[Tuple[int, int, int]] = set()
         self.weak_vars: Set[Tuple[int, int, int]] = set()
         self.weak_calls: Set[int] = set()
+        #: Call addresses inside the arms of the weakly gating ``if``, keyed by what it tests.  A
+        #: sink there runs only on one outcome of the test, not after it, so it is not counted as
+        #: reached on the deny path.
+        self.weak_var_arms: Dict[Tuple[int, int, int], Set[int]] = {}
+        self.weak_call_arms: Dict[int, Set[int]] = {}
         self.edges_capped = False
+        self.node_capped = False
+        self.depth_capped = False
         self.cancelled = False
         self.nodes = 0
 
     def over_budget(self) -> bool:
         if self.nodes >= MAX_NODES:
+            self.node_capped = True
             return True
         if self.should_cancel is not None and self.nodes & 0x3FF == 0 and self.should_cancel():
             self.cancelled = True
             return True
         return self.cancelled
 
+    def too_deep(self, depth: int) -> bool:
+        """Whether ``depth`` is past :data:`MAX_DEPTH`; records the cap so the report notes it."""
+        if depth > MAX_DEPTH:
+            self.depth_capped = True
+            return True
+        return False
+
     def collect_if_vars(self, node: Any, depth: int = 0) -> None:
         """Gather the variables any ``if`` tests, so return branches can be classified later."""
-        if node is None or self.over_budget() or depth > MAX_DEPTH:
+        if node is None or self.over_budget() or self.too_deep(depth):
             return
         self.nodes += 1
         if _op_name(node) == "HLIL_IF":
-            for var in _vars_in(_first(node, "condition")):
+            for var in _vars_in(_first(node, "condition"), walker=self):
                 self.if_condition_vars.add(var)
         for _role, child in _children(node):
             self.collect_if_vars(child, depth + 1)
@@ -248,45 +307,64 @@ class _Walker:
     def scan_gating(self, node: Any, depth: int = 0) -> None:
         """Record the variables and call sites gated by an ``if`` whose arms both fall through.
 
-        When neither arm of the ``if`` returns, the deny outcome of the tested predicate does
-        not stop the failure case: control rejoins and reaches whatever the predicate dominates.
+        When neither arm of the ``if`` exits (see :data:`_EXIT_OPS`), the deny outcome of the
+        tested predicate does not stop the failure case: control rejoins and reaches whatever
+        the predicate dominates after the ``if``.  The calls inside the arms are recorded apart,
+        so a sink that runs only on one outcome is never counted as reached on the deny path.
         """
-        if node is None or self.over_budget() or depth > MAX_DEPTH:
+        if node is None or self.over_budget() or self.too_deep(depth):
             return
         self.nodes += 1
         if _op_name(node) == "HLIL_IF":
             true_b, false_b = _first(node, "true"), _first(node, "false")
-            if not self._contains_ret(true_b) and not self._contains_ret(false_b):
+            if not self._contains_exit(true_b) and not self._contains_exit(false_b):
                 condition = _first(node, "condition")
-                for var in _vars_in(condition):
+                arms: Set[int] = set()
+                self._call_addrs_in(true_b, arms)
+                self._call_addrs_in(false_b, arms)
+                for var in _vars_in(condition, walker=self):
                     self.weak_vars.add(var)
-                self._call_addrs_in(condition)
+                    self.weak_var_arms.setdefault(var, set()).update(arms)
+                tested: Set[int] = set()
+                self._call_addrs_in(condition, tested)
+                for addr in tested:
+                    self.weak_calls.add(addr)
+                    self.weak_call_arms.setdefault(addr, set()).update(arms)
         for _role, child in _children(node):
             self.scan_gating(child, depth + 1)
 
-    def _contains_ret(self, node: Any, depth: int = 0) -> bool:
-        if node is None or depth > MAX_DEPTH:
+    def _contains_exit(self, node: Any, depth: int = 0) -> bool:
+        """Whether ``node`` holds a statement that leaves the arm (see :data:`_EXIT_OPS`).
+
+        Past the node budget (or on cancellation) the answer is ``True``: an arm that cannot be
+        read is treated as stopping the failure case, which only under-reports.
+        """
+        if node is None or self.too_deep(depth):
             return False
-        if _op_name(node) == "HLIL_RET":
+        if self.over_budget():
+            return True
+        self.nodes += 1
+        if _op_name(node) in _EXIT_OPS:
             return True
         for _role, child in _children(node):
-            if self._contains_ret(child, depth + 1):
+            if self._contains_exit(child, depth + 1):
                 return True
         return False
 
-    def _call_addrs_in(self, node: Any, depth: int = 0) -> None:
-        if node is None or depth > MAX_DEPTH:
+    def _call_addrs_in(self, node: Any, into: Set[int], depth: int = 0) -> None:
+        if node is None or self.over_budget() or self.too_deep(depth):
             return
+        self.nodes += 1
         if _op_name(node) in _CALL_OPS:
             addr = _address(node)
             if addr is not None:
-                self.weak_calls.add(addr)
+                into.add(addr)
         for _role, child in _children(node):
-            self._call_addrs_in(child, depth + 1)
+            self._call_addrs_in(child, into, depth + 1)
 
     def prescan(self, node: Any, depth: int = 0) -> None:
         """Record predicate and sink sites and the return-value facts of each predicate."""
-        if node is None or self.over_budget() or depth > MAX_DEPTH:
+        if node is None or self.over_budget() or self.too_deep(depth):
             return
         self.nodes += 1
         if _op_name(node) in _CALL_OPS:
@@ -313,26 +391,36 @@ class _Walker:
         self.sites.setdefault(addr, site)
 
     def _return_facts(self, node: Any) -> Tuple[bool, bool]:
-        """Whether a predicate call's result is used, and whether a use reaches an ``if``."""
+        """Whether a predicate call's result is used, and whether a use reaches a branch.
+
+        The climb from the call stops at its statement boundary: an enclosing ``if`` whose arm
+        merely contains the statement does not test the result.  The result is branched only
+        when the call sits inside the condition operand of an ``if``, loop or ``switch``, or is
+        stored in a variable an ``if`` tests.  A call that is itself a statement (a child of a
+        block, an arm or a loop body) has its result discarded.
+        """
         parent = getattr(node, "parent", None)
-        used = parent is not None and _op_name(parent) != "HLIL_BLOCK"
+        used = parent is not None and _slot(parent, node) != "statement"
         branched = False
         dest_var = _assigned_var(parent)
         if dest_var is not None and dest_var in self.if_condition_vars:
             branched = True
-        ancestor = parent
+        child, ancestor = node, parent
         depth = 0
         while ancestor is not None and depth <= MAX_DEPTH:
-            if _op_name(ancestor) == "HLIL_IF":
+            slot = _slot(ancestor, child)
+            if slot == "condition":
                 branched = True
                 break
-            ancestor = getattr(ancestor, "parent", None)
+            if slot == "statement":
+                break
+            child, ancestor = ancestor, getattr(ancestor, "parent", None)
             depth += 1
         return (used or branched, branched)
 
     def dominance_walk(self, node: Any, doms: Tuple[int, ...], depth: int = 0) -> Tuple[int, ...]:
         """Record dominance edges among sites; return the sites that always execute in ``node``."""
-        if node is None or self.over_budget() or depth > MAX_DEPTH:
+        if node is None or self.over_budget() or self.too_deep(depth):
             return doms
         self.nodes += 1
         addr = _address(node)
@@ -364,9 +452,11 @@ def _deny_reach(walker: _Walker) -> List[Dict[str, Any]]:
     """Deny-path facts: for each weakly gated predicate, the sink addresses it dominates.
 
     A predicate is weakly gated when its result is tested by an ``if`` whose arms both fall
-    through (:meth:`_Walker.scan_gating`); then the sinks it dominates are reachable on the deny
-    path.  The core intersects these with its own dominance relation, so a false edge here only
-    adds a redundant check, never an unsound finding.
+    through (:meth:`_Walker.scan_gating`); then the sinks it dominates after that ``if`` are
+    reachable on the deny path.  A sink inside an arm of the gating ``if`` runs only on one
+    outcome of the test (normally the allow outcome), so it is left out.  The core intersects
+    these with its own dominance relation, so a false edge here only adds a redundant check,
+    never an unsound finding.
     """
     dominated_sinks: Dict[int, List[int]] = {}
     for dominator, dominated in walker.dominance:
@@ -380,7 +470,11 @@ def _deny_reach(walker: _Walker) -> List[Dict[str, Any]]:
                                               and walker.pred_dest_var.get(addr) is not None)
         if not gated:
             continue
-        reaches = sorted(set(dominated_sinks.get(addr, [])))
+        var = walker.pred_dest_var.get(addr)
+        in_arms = set(walker.weak_call_arms.get(addr, ()))
+        if var is not None:
+            in_arms |= walker.weak_var_arms.get(var, set())
+        reaches = sorted(set(dominated_sinks.get(addr, [])) - in_arms)
         if reaches:
             facts.append({"predicate": addr, "reaches": reaches})
     return facts
@@ -400,6 +494,9 @@ def build_handler(func: Any, bv: Any, should_cancel: Optional[Callable[[], bool]
     carries its ``return_used`` and ``return_branched`` SSA facts; each deny-path fact lists the
     sink addresses a weakly gated predicate dominates.  ``should_cancel``, when given, is polled
     during each High Level IL walk so a long function can be cancelled from the background task.
+    When a walk hits :data:`MAX_NODES`, :data:`MAX_DEPTH` or :data:`MAX_EDGES`, each cap is
+    logged at warn level and the dict also carries a ``truncated`` list of notes, which the core
+    keeps in the report so the verdict reads as a lower bound and is never ``clean``.
     """
     root = _hlil_root(func)
     walker = _Walker(bv, should_cancel)
@@ -412,13 +509,27 @@ def build_handler(func: Any, bv: Any, should_cancel: Optional[Callable[[], bool]
     walker.prescan(root)
     walker.nodes = 0
     walker.dominance_walk(root, ())
+    notes: List[str] = []
     if walker.edges_capped:
         log("warn", f"dominance edges reached the cap of {MAX_EDGES}; the verdict is a lower bound")
-    return {
+        notes.append(f"High Level IL dominance edges (at least {MAX_EDGES}, analyzed {MAX_EDGES}); "
+                     "the verdict is a lower bound")
+    if walker.node_capped:
+        notes.append(f"High Level IL nodes (at least {MAX_NODES}, analyzed {MAX_NODES} per walk); "
+                     "the verdict is a lower bound")
+        log("warn", f"High Level IL walk reached the cap of {MAX_NODES} nodes; the verdict is a lower bound")
+    if walker.depth_capped:
+        notes.append(f"High Level IL nesting depth (at least {MAX_DEPTH + 1}, analyzed {MAX_DEPTH}); "
+                     "the verdict is a lower bound")
+        log("warn", f"High Level IL walk reached the depth cap of {MAX_DEPTH}; the verdict is a lower bound")
+    handler: Dict[str, Any] = {
         "sites": list(walker.sites.values()),
         "dominance": [list(pair) for pair in walker.dominance],
         "deny_reach": _deny_reach(walker),
     }
+    if notes:
+        handler["truncated"] = notes
+    return handler
 
 
 def function_name(func: Any) -> str:

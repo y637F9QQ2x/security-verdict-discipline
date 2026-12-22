@@ -58,7 +58,11 @@ class HighLevelILOperation(enum.IntEnum):
     HLIL_FOR = 5
     HLIL_SWITCH = 6
     HLIL_CASE = 7
+    HLIL_BREAK = 8
+    HLIL_CONTINUE = 9
     HLIL_RET = 11
+    HLIL_NORET = 12
+    HLIL_GOTO = 13
     HLIL_VAR_INIT = 16
     HLIL_ASSIGN = 17
     HLIL_VAR = 21
@@ -70,6 +74,7 @@ class HighLevelILOperation(enum.IntEnum):
     HLIL_CMP_NE = 68
     HLIL_CALL = 66
     HLIL_TAILCALL = 81
+    HLIL_UNREACHABLE = 112
 
 
 class VariableSourceType(enum.IntEnum):
@@ -478,6 +483,34 @@ class HighLevelILRet(HighLevelILInstruction):
     @property
     def detailed_operands(self) -> List[Tuple[str, Any, str]]:
         return [("src", self.src, "List")]
+
+
+class HighLevelILNoret(HighLevelILInstruction):
+    operation = HighLevelILOperation.HLIL_NORET
+
+
+class HighLevelILUnreachable(HighLevelILInstruction):
+    operation = HighLevelILOperation.HLIL_UNREACHABLE
+
+
+class HighLevelILBreak(HighLevelILInstruction):
+    operation = HighLevelILOperation.HLIL_BREAK
+
+
+class HighLevelILContinue(HighLevelILInstruction):
+    operation = HighLevelILOperation.HLIL_CONTINUE
+
+
+class HighLevelILGoto(HighLevelILInstruction):
+    operation = HighLevelILOperation.HLIL_GOTO
+
+    def __init__(self, target: Any = None, address: int = 0) -> None:
+        super().__init__(address)
+        self.target = target
+
+    @property
+    def detailed_operands(self) -> List[Tuple[str, Any, str]]:
+        return [("target", self.target, "GotoLabel")]
 
 
 class HighLevelILBlock(HighLevelILInstruction):

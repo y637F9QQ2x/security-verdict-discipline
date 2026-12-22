@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import binaryninja as bn
+import pytest
 
 from security_verdict_discipline import bn_adapter as adapter
 from security_verdict_discipline.core.failpath import analyze
@@ -200,3 +201,206 @@ def test_function_name_fallback():
             raise RuntimeError("no name")
 
     assert adapter.function_name(_Bad()) == "function"
+
+
+# --------------------------------------------------------------------------- regression tests
+
+
+def _var(name="granted"):
+    return bn.Variable(bn.VariableSourceType.StackVariableSourceType, 0, 0x10, name)
+
+
+def _rows(handler):
+    return {row.category for row in analyze(handler).rows}
+
+
+def test_sink_inside_the_allow_arm_is_not_on_the_deny_path():
+    # granted = AccessCheck(...); if (granted) { NtCreateFile(...); }  -- the canonical correct
+    # pattern: neither arm returns, but the sink runs only on the allow outcome.
+    view = bn.BinaryView()
+    var = _var()
+    var_init = bn.HighLevelILVarInit(var, _call(view, "AccessCheck", PRED, PRED_T), address=PRED)
+    condition = bn.HighLevelILVar(var, address=0x14)
+    guard = bn.HighLevelILIf(condition, bn.HighLevelILBlock([_call(view, "NtCreateFile", SINK, SINK_T)]), address=0x14)
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([var_init, guard])), view)
+    assert [PRED, SINK] in handler["dominance"]  # the predicate does dominate the sink
+    assert handler["deny_reach"] == []
+    assert "sink-reached-on-deny-path" not in _rows(handler)
+
+
+def test_sink_inside_the_arm_of_a_call_condition_is_not_on_the_deny_path():
+    # if (SeAccessCheck(...)) { NtCreateFile(...); }
+    view = bn.BinaryView()
+    condition = _call(view, "SeAccessCheck", PRED, PRED_T)
+    guard = bn.HighLevelILIf(condition, bn.HighLevelILBlock([_call(view, "NtCreateFile", SINK, SINK_T)]), address=0x14)
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([guard])), view)
+    assert handler["deny_reach"] == []
+    assert analyze(handler).clean is True
+
+
+def test_sink_after_a_weak_if_is_still_on_the_deny_path():
+    # if (granted) { log(); }  NtCreateFile(...);  -- the sink after the if runs on both outcomes.
+    view = bn.BinaryView()
+    var = _var()
+    var_init = bn.HighLevelILVarInit(var, _call(view, "AccessCheck", PRED, PRED_T), address=PRED)
+    arm_sink = _call(view, "NtOpenFile", 0x30, 0x9002)
+    guard = bn.HighLevelILIf(bn.HighLevelILVar(var, address=0x14), bn.HighLevelILBlock([arm_sink]), address=0x14)
+    after = _call(view, "NtCreateFile", SINK, SINK_T)
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([var_init, guard, after])), view)
+    assert handler["deny_reach"] == [{"predicate": PRED, "reaches": [SINK]}]  # 0x30 (in the arm) left out
+
+
+def test_predicate_nested_in_an_unrelated_if_body_is_discarded():
+    # if (irp != 0) { SeAccessCheck(...); NtCreateFile(...); }  -- the enclosing if tests irp,
+    # not the predicate, so the predicate result is discarded.
+    view = bn.BinaryView()
+    irp = _var("irp")
+    condition = bn.HighLevelILCmpNe(bn.HighLevelILVar(irp, address=0x8), bn.HighLevelILConst(0, address=0x8), address=0x8)
+    body = bn.HighLevelILBlock([_call(view, "SeAccessCheck", PRED, PRED_T), _call(view, "NtCreateFile", SINK, SINK_T)])
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([bn.HighLevelILIf(condition, body, address=0x8)])), view)
+    pred = next(s for s in handler["sites"] if s["addr"] == PRED)
+    assert pred["return_used"] is False and pred["return_branched"] is False
+    assert "return-discarded" in _rows(handler)
+
+
+def test_predicate_as_a_single_statement_arm_is_discarded():
+    # In real HLIL an arm can be the statement itself, so the call's direct parent is the IF.
+    view = bn.BinaryView()
+    irp = _var("irp")
+    guard = bn.HighLevelILIf(bn.HighLevelILVar(irp, address=0x8), _call(view, "SeAccessCheck", PRED, PRED_T), address=0x8)
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([guard])), view)
+    pred = next(s for s in handler["sites"] if s["addr"] == PRED)
+    assert pred["return_used"] is False and pred["return_branched"] is False
+
+
+def test_stored_predicate_nested_in_an_unrelated_if_is_stored_but_never_branched():
+    view = bn.BinaryView()
+    irp = _var("irp")
+    status = bn.Variable(bn.VariableSourceType.StackVariableSourceType, 1, 0x18, "status")
+    store = bn.HighLevelILVarInit(status, _call(view, "GetTokenInformation", PRED, PRED_T), address=PRED)
+    guard = bn.HighLevelILIf(bn.HighLevelILVar(irp, address=0x8), bn.HighLevelILBlock([store]), address=0x8)
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([guard])), view)
+    pred = next(s for s in handler["sites"] if s["addr"] == PRED)
+    assert pred["return_used"] is True and pred["return_branched"] is False
+    assert "return-stored-but-never-branched" in _rows(handler)
+
+
+def test_predicate_in_a_loop_condition_is_branched():
+    view = bn.BinaryView()
+    loop = bn.HighLevelILWhile(_call(view, "SeAccessCheck", PRED, PRED_T), bn.HighLevelILBlock([]), address=0x8)
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([loop])), view)
+    pred = next(s for s in handler["sites"] if s["addr"] == PRED)
+    assert pred["return_used"] is True and pred["return_branched"] is True
+
+
+def _exit_statement(view, kind):
+    if kind == "goto":
+        return bn.HighLevelILGoto("fail", address=0x18)
+    if kind == "noret":
+        return bn.HighLevelILBlock([_call(view, "KeBugCheckEx", 0x16, 0x9003), bn.HighLevelILNoret(address=0x18)])
+    if kind == "tailcall":
+        view.define_symbol(0x9004, "FailRequest")
+        return bn.HighLevelILTailcall(bn.HighLevelILConstPtr(constant=0x9004, address=0x18), [], address=0x18)
+    return {"unreachable": bn.HighLevelILUnreachable, "break": bn.HighLevelILBreak,
+            "continue": bn.HighLevelILContinue, "ret": bn.HighLevelILRet}[kind](address=0x18)
+
+
+@pytest.mark.parametrize("kind", ["ret", "goto", "noret", "tailcall", "unreachable", "break", "continue"])
+def test_an_arm_that_exits_stops_the_deny_path(kind):
+    # if (!granted) goto fail / KeBugCheckEx() / return Fail() / break / ...;  NtCreateFile(...);
+    view = bn.BinaryView()
+    var = _var()
+    var_init = bn.HighLevelILVarInit(var, _call(view, "AccessCheck", PRED, PRED_T), address=PRED)
+    condition = bn.HighLevelILCmpE(bn.HighLevelILVar(var, address=0x14), bn.HighLevelILConst(0, address=0x14), address=0x14)
+    guard = bn.HighLevelILIf(condition, _exit_statement(view, kind), address=0x14)
+    root = bn.HighLevelILBlock([var_init, guard, _call(view, "NtCreateFile", SINK, SINK_T)])
+    handler = adapter.build_handler(_function(view, root), view)
+    assert handler["deny_reach"] == []
+    assert "sink-reached-on-deny-path" not in _rows(handler)
+
+
+def test_depth_cap_is_noted_in_the_handler_and_the_report(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_DEPTH", 3)
+    view = bn.BinaryView()
+    nested = bn.HighLevelILBlock([_call(view, "NtCreateFile", SINK, SINK_T)])
+    for _ in range(8):
+        nested = bn.HighLevelILBlock([nested])
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock([nested])), view)
+    assert any("nesting depth (at least 4, analyzed 3)" in note for note in handler["truncated"])
+    assert bn.logs("warn", "depth cap of 3")
+    report = analyze(handler)
+    assert report.clean is False and any("nesting depth" in note for note in report.truncated)
+
+
+def test_node_cap_is_noted_in_the_handler_and_the_report(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_NODES", 4)
+    view = bn.BinaryView()
+    calls = [_call(view, "NtCreateFile", 0x100 + 0x10 * i, 0x9000 + i) for i in range(10)]
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock(calls)), view)
+    assert any("High Level IL nodes (at least 4, analyzed 4 per walk)" in note for note in handler["truncated"])
+    assert bn.logs("warn", "cap of 4 nodes")
+    report = analyze(handler)
+    assert report.clean is False and report.rows == ()
+
+
+def test_edge_cap_is_noted_in_the_report(monkeypatch):
+    # MAX_EDGES equals the core's MAX_DOMINANCE, so the core never sees an over-long list; the
+    # adapter must pass the cap on itself or a truncated analysis would read as clean.
+    monkeypatch.setattr(adapter, "MAX_EDGES", 3)
+    view = bn.BinaryView()
+    calls = [_call(view, "NtCreateFile", 0x100 + 0x10 * i, 0x9000 + i) for i in range(5)]
+    handler = adapter.build_handler(_function(view, bn.HighLevelILBlock(calls)), view)
+    assert any("dominance edges (at least 3, analyzed 3)" in note for note in handler["truncated"])
+    report = analyze(handler)
+    assert report.clean is False and any("dominance edges" in note for note in report.truncated)
+
+
+def test_uncapped_walk_carries_no_truncation_note():
+    view = bn.BinaryView()
+    root = bn.HighLevelILBlock([_call(view, "SeAccessCheck", PRED, PRED_T)])
+    assert "truncated" not in adapter.build_handler(_function(view, root), view)
+
+
+def _nested_weak_ifs(levels):
+    var = _var("irp")
+    node = bn.HighLevelILBlock([bn.HighLevelILNop()])
+    for _ in range(levels):
+        node = bn.HighLevelILIf(bn.HighLevelILVar(var), bn.HighLevelILBlock([node]))
+    return bn.HighLevelILBlock([node])
+
+
+def test_gating_helpers_spend_the_node_budget(monkeypatch):
+    # Without a budget, the arm scans of nested ifs re-walk every subtree once per enclosing if
+    # (about nodes x depth).  The helpers now count against MAX_NODES like the main walkers.
+    root = _nested_weak_ifs(60)
+    visits = {"n": 0}
+    real_children = adapter._children
+
+    def counting(node):
+        visits["n"] += 1
+        return real_children(node)
+
+    monkeypatch.setattr(adapter, "_children", counting)
+    monkeypatch.setattr(adapter, "MAX_NODES", 100)
+    walker = adapter._Walker(bn.BinaryView())
+    walker.scan_gating(root)
+    assert walker.nodes <= 100
+    assert walker.node_capped is True
+    assert visits["n"] <= 6 * 100  # bounded by the budget, not by 60 x subtree size
+
+
+def test_gating_helpers_poll_cancellation():
+    polls = {"n": 0}
+
+    def cancel():
+        polls["n"] += 1
+        return True
+
+    walker = adapter._Walker(bn.BinaryView(), should_cancel=cancel)
+    walker.nodes = 0x400  # the next poll point
+    assert walker._contains_exit(bn.HighLevelILBlock([bn.HighLevelILNop()])) is True  # unreadable arm stops
+    assert walker.cancelled is True and polls["n"] == 1
+    into = set()
+    walker._call_addrs_in(bn.HighLevelILCall(bn.HighLevelILConstPtr(constant=1), [], address=0x40), into)
+    assert into == set()
+    assert adapter._vars_in(bn.HighLevelILVar(_var()), walker=walker) == []

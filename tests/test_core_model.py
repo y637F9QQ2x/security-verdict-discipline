@@ -224,3 +224,45 @@ def test_parse_handler_caps_aggregate_reach_across_facts(monkeypatch):
     total = sum(len(fact.reaches) for fact in handler.deny_reach)
     assert total <= 10  # the aggregate is bounded, not 24
     assert any("reach addresses (at least" in note for note in handler.truncated)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {1: 0},
+        {None: 0, "sites": []},
+        {(1, 2): 0, "zz": 1},
+        {"sites": [{"kind": "sink", "addr": 1, 2: 3}]},
+        {"sites": [{"kind": "sink", "addr": 1, None: 3, "bogus": 1}]},
+        {"deny_reach": [{"predicate": 1, (0,): 2}]},
+        {"deny_reach": [{"predicate": 1, 5: 2, "zz": 0}]},
+    ],
+)
+def test_parse_handler_rejects_non_str_keys_with_parse_error(raw):
+    # Non-str (and mixed-type) keys must not make the unknown-field message raise TypeError.
+    with pytest.raises(ParseError, match="unknown field"):
+        parse_handler(raw)
+
+
+def test_parse_handler_keeps_caller_truncation_notes():
+    from security_verdict_discipline.core.failpath import analyze
+
+    raw = {"sites": [], "truncated": ["High Level IL nodes (at least 10, analyzed 10)"]}
+    assert parse_handler(raw).truncated == ("High Level IL nodes (at least 10, analyzed 10)",)
+    report = analyze(raw)
+    assert report.clean is False and report.rows == ()
+    assert "High Level IL nodes (at least 10, analyzed 10)" in report.truncated
+
+
+@pytest.mark.parametrize("notes", [5, "x", [1], [""], ["a\nb"], ["x" * 5000], [None]])
+def test_parse_handler_rejects_malformed_truncation_notes(notes):
+    with pytest.raises(ParseError):
+        parse_handler({"truncated": notes})
+
+
+def test_parse_handler_caps_caller_truncation_notes():
+    from security_verdict_discipline.core.model import MAX_NOTES
+
+    handler = parse_handler({"truncated": [f"note {i}" for i in range(MAX_NOTES + 3)]})
+    assert len(handler.truncated) == MAX_NOTES + 1
+    assert handler.truncated[-1] == f"truncated (at least {MAX_NOTES + 3}, analyzed {MAX_NOTES})"

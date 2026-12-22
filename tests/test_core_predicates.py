@@ -74,3 +74,26 @@ def test_families_are_internally_disjoint():
     for _family, names in FAMILY_NAMES:
         assert not (names & seen), "a name appears in two families"
         seen |= names
+
+
+@pytest.mark.parametrize(
+    "name, bare, family",
+    [
+        ("_SeAccessCheck@40", "seaccesscheck", FAMILY_ACCESS_CHECK),
+        ("__imp__AccessCheck@32", "accesscheck", FAMILY_ACCESS_CHECK),
+        ("@Fn@8", "fn", None),
+        ("@SePrivilegeCheck@12", "seprivilegecheck", FAMILY_PRIVILEGE_CHECK),
+        ("ntdll.dll!_NtAccessCheck@32", "ntaccesscheck", FAMILY_ACCESS_CHECK),
+        ("_EqualSid@8", "equalsid", FAMILY_IDENTITY_COMPARE),
+    ],
+)
+def test_normalize_keeps_the_identifier_of_x86_decorated_names(name, bare, family):
+    # stdcall (_Name@N) and fastcall (@Name@N) decorations put the argument-byte count after the
+    # '@'; the identifier is the part before it, never the trailing number.
+    assert normalize(name) == bare
+    assert classify_name(name) == family
+
+
+def test_decorated_impersonation_names_stay_carved_out():
+    assert is_impersonation("_ImpersonateLoggedOnUser@4")
+    assert classify_name("__imp__RevertToSelf@0") is None

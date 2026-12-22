@@ -144,6 +144,7 @@ class _AuditTask(bn.BackgroundTaskThread):
                 f"{name}: {len(report.rows)} security-verdict-discipline finding(s) over "
                 f"{report.predicate_count} predicate site(s)",
             )
+            adapter.log("info", text_report(report, title))
             return
         adapter.show_report(self.bv, title, markdown_report(report, title), text_report(report, title))
 

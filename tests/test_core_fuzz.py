@@ -135,3 +135,36 @@ def test_fuzz_evaluate_matches_analyze_rows():
         raw = _random_handler(r)
         handler = parse_handler(raw)
         assert list(analyze(raw).rows) == evaluate(handler)
+
+
+_ODD_KEYS = (0, 1, -1, None, (1, 2), (), 2.5, True, frozenset({1}))
+
+
+def test_fuzz_non_str_keys_raise_only_parse_error():
+    # Insert int/None/tuple (and other hashable non-str) keys at each mapping level: the
+    # handler, a site and a deny-path fact.  Only ParseError may escape, never TypeError.
+    r = random.Random(SEED + 4)
+    rejected = 0
+    for _ in range(ITERATIONS):
+        handler = _random_handler(r)
+        level = r.randrange(3)
+        key = r.choice(_ODD_KEYS)
+        if level == 0 or (level == 1 and not handler["sites"]) or (level == 2 and not handler["deny_reach"]):
+            handler[key] = r.choice(_JUNK)
+            if r.random() < 0.5:
+                handler["extra"] = 1  # mix str and non-str unknown keys
+        elif level == 1:
+            site = dict(handler["sites"][0])
+            site[key] = r.choice(_JUNK)
+            if r.random() < 0.5:
+                site["bogus"] = 1
+            handler["sites"] = [site] + handler["sites"][1:]
+        else:
+            fact = dict(handler["deny_reach"][0])
+            fact[key] = r.choice(_JUNK)
+            handler["deny_reach"] = [fact] + handler["deny_reach"][1:]
+        try:
+            parse_handler(handler)
+        except ParseError:
+            rejected += 1
+    assert rejected == ITERATIONS  # every odd key is an unknown field
