@@ -57,13 +57,14 @@ A call counts as a sink when its callee is one of these 33 functions:
 | Section and file mapping | NtMapViewOfSection, MapViewOfFile |
 | Handle duplication | DuplicateHandle, NtDuplicateObject |
 
-A report is clean only when it has no rows and no truncation note. Per function, the adapter
-walks at most 262,144 High Level IL nodes, descends at most 512 levels of nesting and emits at
-most 1,048,576 dominance edges. The core reads at most 65,536 sites, 65,536 deny-path facts
-and 65,536 addresses per fact (1,048,576 across all facts), keeps at most 65,536 rows (the
-most severe ones) and stops after a work budget of 2,097,152 units. Each cap that is hit
-adds a note to the report that gives the count as `at least N`, and a report with such a note
-is never clean.
+A report is clean only when it has no rows and no truncation note. Per function, each High
+Level IL walk of the adapter visits at most 262,144 nodes and descends at most 512 levels of
+nesting, and the adapter emits at most 1,048,576 dominance edges. The core reads at most 65,536
+sites, 65,536 deny-path facts and 65,536 addresses per fact (1,048,576 across all facts), keeps
+at most 65,536 rows (the most severe ones) and stops after a work budget of 2,097,152 units.
+Each cap that is hit adds a note to the report (an input, walk or row cap gives the count as
+`at least N`; the work budget says the verdict is a lower bound), and a report with such a
+note is never clean.
 
 ## Settings
 
