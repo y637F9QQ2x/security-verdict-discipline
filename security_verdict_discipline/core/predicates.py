@@ -7,7 +7,7 @@ name to the family it belongs to, or ``None`` when the name is not a tracked pre
 
 The impersonation and revert APIs (RpcImpersonateClient, CoImpersonateClient,
 IServerSecurity::ImpersonateClient, ImpersonateLoggedOnUser, RpcRevertToSelf and the rest)
-are EXPLICITLY EXCLUDED here: their return-value discipline is owned by the separate
+are excluded here: their return-value discipline is owned by the separate
 impersonation-discipline analysis, and this catalog carves them out so the two never report
 the same site.  :func:`is_impersonation` exposes the carve-out for callers and tests.
 

@@ -6,9 +6,9 @@ the set of addresses reachable on its deny or error edge.  A sink is reported
 guard, see :mod:`.dominance`) and the sink is in that deny-reachable set, so the guarded
 operation still runs although the check reported denial.
 
-:func:`evaluate` composes the three detectors - the two return-discipline detectors of
-:mod:`.retflow` and this deny-path detector - into the ordered, capped verdict rows, and
-:func:`analyze` is the one-call entry the adapter and the orchestrator use: it parses the raw
+:func:`evaluate` composes the three detectors (the two return-discipline detectors of
+:mod:`.retflow` and this deny-path detector) into the ordered, capped verdict rows, and
+:func:`analyze` is the one-call entry the adapter and bn-orchestrator-mcp use: it parses the raw
 facts and returns a :class:`~.model.Report`.  Both raise only :class:`~.errors.ParseError` on
 bad input.
 """

@@ -1,7 +1,8 @@
 """Render a :class:`~.model.Report` as Markdown, plain text or a JSON-ready structure.
 
-The adapter shows the Markdown in Binary Ninja; the orchestrator wrapper returns
-:func:`to_rows` so the research workflow receives the verdict as structured data.
+The adapter shows the Markdown in Binary Ninja; :func:`to_summary` (with the rows from
+:func:`to_rows`) gives a headless caller such as bn-orchestrator-mcp the verdict as structured
+data.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ def _cell(text: str) -> str:
 
 
 def to_rows(report: Report) -> List[Dict[str, Any]]:
-    """The verdict rows as plain dictionaries (what the orchestrator tool returns)."""
+    """The verdict rows as plain dictionaries (the ``rows`` entry of :func:`to_summary`)."""
     rows: List[Dict[str, Any]] = []
     for row in report.rows:
         rows.append(

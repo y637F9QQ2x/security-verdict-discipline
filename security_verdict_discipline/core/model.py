@@ -398,7 +398,7 @@ _HANDLER_FIELDS = frozenset({"sites", "dominance", "deny_reach", "truncated"})
 def _field_list(keys: object) -> str:
     """The unknown keys of a mapping as text; a non-str key is shown by its ``repr``.
 
-    Mapping keys need not be strings (the orchestrator passes plain dicts, not only JSON), and
+    Mapping keys need not be strings (bn-orchestrator-mcp passes plain dicts, not only JSON), and
     joining or sorting mixed key types would raise ``TypeError`` instead of :class:`ParseError`.
     """
     return ", ".join(sorted(key if isinstance(key, str) else repr(key) for key in keys))  # type: ignore[union-attr]

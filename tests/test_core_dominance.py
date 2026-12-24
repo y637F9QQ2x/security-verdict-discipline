@@ -47,9 +47,9 @@ def test_guarded_sinks_stops_on_budget():
 
 def test_dominance_reach_charges_every_edge_on_a_dense_graph():
     # A complete graph: every node dominates every other, so each source scans O(k^2) edges and
-    # the whole walk is O(k^3).  Charging only on new-node discovery (the old bug) spent only
-    # O(k^2) and never tripped the default budget, leaving the walk cubic; charging per edge
-    # examined means the default budget IS exhausted well before the walk could run away.
+    # the whole walk is O(k^3).  Charging only on new-node discovery would spend O(k^2) and
+    # never trip the default budget, leaving the walk cubic; charging per edge examined exhausts
+    # the default budget before the walk runs away.
     k = 200
     addrs = [0x1000 + 0x10 * i for i in range(k)]
     dominance = [(a, b) for a in addrs for b in addrs if a != b]

@@ -371,7 +371,7 @@ def _nested_weak_ifs(levels):
 
 def test_gating_helpers_spend_the_node_budget(monkeypatch):
     # Without a budget, the arm scans of nested ifs re-walk every subtree once per enclosing if
-    # (about nodes x depth).  The helpers now count against MAX_NODES like the main walkers.
+    # (about nodes x depth).  The helpers count against MAX_NODES like the main walkers.
     root = _nested_weak_ifs(60)
     visits = {"n": 0}
     real_children = adapter._children
