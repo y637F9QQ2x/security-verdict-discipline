@@ -1,35 +1,35 @@
 # Security Verdict Discipline
 
-A Binary Ninja helper that audits how a Windows service or driver handler consumes the
-return value of each security predicate it calls, and reports a per-handler verdict. It
-answers one question a generic slicer does not: over a whole handler, does a security check
-actually gate the operation it is meant to protect, or is its verdict discarded, kept but
-never acted on, or overrun on the deny path?
+Security Verdict Discipline checks, for each security-predicate call in a Windows service or
+driver handler, whether the predicate's return value gates the operation it protects. It
+reads the handler's High Level IL and reports a per-handler verdict that marks each result
+that is discarded, each result that is stored but never tested by a branch, and each guarded
+sink that still runs on the deny path.
 
-The verdict is drawn from a fixed three-category taxonomy:
+Each finding has one of three categories:
 
-- `return-discarded`: the predicate result has no use at all. The call decides nothing, so
-  execution continues as if the check had passed (CWE-252 Unchecked Return Value).
+- `return-discarded`: the predicate result has no use at all, so execution continues as if
+  the check had passed (CWE-252 Unchecked Return Value).
 - `return-stored-but-never-branched`: the result is bound to a variable or passed on, but no
-  branch ever tests it, so the verdict changes no control flow (CWE-253 Incorrect Check of
-  Return Value).
-- `sink-reached-on-deny-path`: the predicate dominates a sensitive sink (so it is the guard
-  for that sink), yet the sink is still reachable on the edge where the predicate reported
-  denial or failure. The guarded operation runs although the check failed.
+  branch tests it (CWE-253 Incorrect Check of Return Value).
+- `sink-reached-on-deny-path`: the predicate dominates a sink (so it is the guard for that
+  sink), and the sink is still reachable on the edge where the predicate reported denial or
+  failure.
 
-The curated predicate family covers access checks (SeAccessCheck, AuthzAccessCheck,
-AccessCheckByType), privilege checks (SePrivilegeCheck), signature and hash verification
-(WinVerifyTrust, BCryptVerifySignature), SID and token comparison (EqualSid,
+The built-in catalog has six predicate families: access checks (SeAccessCheck,
+AuthzAccessCheck, AccessCheckByType), privilege checks (SePrivilegeCheck), signature and hash
+verification (WinVerifyTrust, BCryptVerifySignature), SID and token comparison (EqualSid,
 CheckTokenMembership), token-information queries (GetTokenInformation) and security-status
 queries (NtQuerySecurityObject). The impersonation and revert APIs (RpcImpersonateClient,
-CoImpersonateClient, RpcRevertToSelf and the rest) are deliberately excluded: their return
-discipline is covered by a separate impersonation-discipline analysis, and this plugin carves
-them out so the two never report the same site.
+CoImpersonateClient, RpcRevertToSelf and the rest) are deliberately excluded:
+[Impersonation Discipline Verdict](https://github.com/y637F9QQ2x/impersonation-discipline)
+covers their return discipline, and the carve-out keeps the two plugins from reporting the
+same site.
 
-The analysis core is pure Python. It consumes facts the caller gathers from Binary Ninja
-(predicate and sink sites, each predicate's return SSA facts, a dominance relation and the
-deny-path reachable set of each predicate) and produces the verdict. The core never reads
-bytes, so it runs both inside Binary Ninja and through an analysis orchestrator that supplies
+The core is pure Python and works on facts the caller gathers from Binary Ninja: predicate
+and sink sites, each predicate's return SSA facts, a dominance relation and the deny-path
+reachable set of each predicate. It never reads bytes, so it runs inside Binary Ninja and
+under [bn-orchestrator-mcp](https://github.com/y637F9QQ2x/bn-orchestrator-mcp), which supplies
 the same facts.
 
 ## Installation
@@ -45,8 +45,25 @@ the verdict as a Markdown report grouped by category, with the predicate and sin
 each finding joins. When no UI is available (for example headless), the report is written to
 the log instead.
 
-A clean handler reports no findings. When the input is larger than the analysis caps, the
-report notes `at least N` rather than dropping data silently.
+A call counts as a sink when its callee is one of these 33 functions:
+
+| Operation | Functions |
+| --- | --- |
+| File create, open, write, copy, move and delete | NtCreateFile, NtOpenFile, CreateFileW, CreateFileA, NtWriteFile, WriteFile, CopyFileW, MoveFileExW, DeleteFileW |
+| Registry key create and open, value set | NtCreateKey, NtOpenKey, RegCreateKeyExW, RegCreateKeyExA, RegOpenKeyExW, RegOpenKeyExA, NtSetValueKey, RegSetValueExW |
+| Device I/O control | NtDeviceIoControlFile, DeviceIoControl |
+| Process creation | CreateProcessW, CreateProcessA, CreateProcessAsUserW, ShellExecuteW, NtCreateProcess, NtCreateProcessEx |
+| Security-descriptor writes | NtSetSecurityObject, SetNamedSecurityInfoW, SetKernelObjectSecurity, SetFileSecurityW |
+| Section and file mapping | NtMapViewOfSection, MapViewOfFile |
+| Handle duplication | DuplicateHandle, NtDuplicateObject |
+
+A report is clean only when it has no rows and no truncation note. Per function, the adapter
+walks at most 262,144 High Level IL nodes, descends at most 512 levels of nesting and emits at
+most 1,048,576 dominance edges. The core reads at most 65,536 sites, 65,536 deny-path facts
+and 65,536 addresses per fact (1,048,576 across all facts), keeps at most 65,536 rows (the
+most severe ones) and stops after a work budget of 2,097,152 units. Each cap that is hit
+adds a note to the report that gives the count as `at least N`, and a report with such a note
+is never clean.
 
 ## Settings
 
@@ -62,15 +79,15 @@ Settings live in the `Security Verdict Discipline` group.
   that follow it in its block and everything beneath them, and a branch or loop body does not
   dominate code outside it. This is sound for structured handlers; it does not model
   irreducible control flow or dominance established only through computed jumps.
-- Call sites are matched by callee name against the built-in predicate family and sink set,
+- Call sites are matched by callee name against the built-in predicate catalog and sink set,
   resolved from the symbol at a direct call's target. Indirect calls and calls to functions
   outside the sets are not classified. Impersonation and revert APIs are never classified as
   predicates.
 - The return-use and deny-path facts the bundled adapter derives are conservative heuristics
   over the High Level IL, not a full dataflow proof: a predicate counts as weakly gated for
   the deny-path verdict only when its gating branch cannot be shown to stop the failure case
-  (neither arm returns). When an orchestrator supplies the facts directly (for example from
-  the research project's dataflow verbs), those facts are used as given.
+  (neither arm returns). When a caller such as bn-orchestrator-mcp supplies the facts
+  directly, the core uses them as given.
 
 ## Prior art
 
@@ -121,8 +138,7 @@ The core has line and branch coverage of at least 90 percent (enforced by `fail_
 
 ## License
 
-This plugin is under the MIT License (see [LICENSE](LICENSE)). It bundles two pieces of
-third-party material, each with its notice:
+The repository bundles two pieces of third-party material, each with its notice:
 
 - `.github/workflows/release.yml` is Vector 35's sample plugin release workflow
   ([Vector35/sample_plugin](https://github.com/Vector35/sample_plugin)), copied unmodified;
