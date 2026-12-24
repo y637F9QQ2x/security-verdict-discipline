@@ -17,7 +17,7 @@ from security_verdict_discipline.core.model import parse_handler
 from security_verdict_discipline.core.report import markdown_report, text_report, to_summary
 
 ITERATIONS = 2000
-SEED = 20261221
+SEED = 7919
 _ADDRS = (0, 1, 7, 0x1000, 0x1100, 0x1200, 0x1300, (1 << 64) - 1)
 _JUNK = (None, 0, 1, -1, True, "x", 2.5, [], {}, (1 << 64), "predicate", [1, 2], {"kind": "sink"})
 _FAMILIES = model.FAMILIES
