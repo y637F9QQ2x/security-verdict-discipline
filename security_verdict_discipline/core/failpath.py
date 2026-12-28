@@ -10,7 +10,8 @@ operation still runs although the check reported denial.
 :mod:`.retflow` and this deny-path detector) into the ordered, capped verdict rows, and
 :func:`analyze` is the one-call entry the adapter and bn-orchestrator-mcp use: it parses the raw
 facts and returns a :class:`~.model.Report`.  Both raise only :class:`~.errors.ParseError` on
-bad input.
+bad input.  A predicate whose handling the facts cannot settle adds an ``undecided, because ...``
+line to :attr:`~.model.Report.undecided` instead of a row (see :func:`~.retflow.undecided_reason`).
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ class _Collector:
         self.rows: List[VerdictRow] = []
         self.dropped = 0
         self.exhausted = False
+        self.undecided: List[str] = []
         self._total = 0
 
     def offer(self, row: VerdictRow) -> None:
@@ -149,6 +151,9 @@ def _collect(handler: Handler, budget: Optional[WorkBudget] = None) -> _Collecto
         row = retflow.return_verdict(predicate)
         if row is not None:
             collector.offer(row)
+        reason = retflow.undecided_reason(predicate)
+        if reason is not None:
+            collector.undecided.append(reason)
         if budget.exhausted:
             continue
         deny_set = deny.get(predicate.addr)
@@ -190,10 +195,10 @@ def analyze(raw: object) -> Report:
     if collector.dropped:
         total = len(collector.rows) + collector.dropped
         truncated.append(f"verdict rows (at least {total}, reported {len(collector.rows)})")
-    return _report_from(handler, collector.rows, truncated)
+    return _report_from(handler, collector.rows, truncated, collector.undecided)
 
 
-def _report_from(handler: Handler, rows: List[VerdictRow], truncated: List[str]) -> Report:
+def _report_from(handler: Handler, rows: List[VerdictRow], truncated: List[str], undecided: List[str]) -> Report:
     try:
         return Report(
             rows=tuple(rows),
@@ -202,7 +207,8 @@ def _report_from(handler: Handler, rows: List[VerdictRow], truncated: List[str])
             dominance_count=len(handler.dominance),
             deny_reach_count=len(handler.deny_reach),
             truncated=tuple(truncated),
-            clean=not rows and not truncated,
+            clean=not rows and not truncated and not undecided,
+            undecided=tuple(undecided),
         )
     except (TypeError, ValueError) as exc:  # pragma: no cover - rows and counts were validated above
         raise ParseError(str(exc), "report") from exc

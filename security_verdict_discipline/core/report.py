@@ -55,9 +55,13 @@ def to_rows(report: Report) -> List[Dict[str, Any]]:
 
 
 def to_summary(report: Report) -> Dict[str, Any]:
-    """A compact JSON-ready summary: counts, per-category totals, rows and truncation notes."""
+    """A compact JSON-ready summary: counts, per-category totals, rows and truncation notes.
+
+    An ``undecided`` list (the report's ``undecided, because ...`` lines) is added only when the
+    report has one, so the summary of a report without them keeps its 1.0.1 keys.
+    """
     by_category = report.by_category()
-    return {
+    summary: Dict[str, Any] = {
         "clean": report.clean,
         "counts": {
             "predicate": report.predicate_count,
@@ -70,6 +74,9 @@ def to_summary(report: Report) -> Dict[str, Any]:
         "rows": to_rows(report),
         "truncated": list(report.truncated),
     }
+    if report.undecided:
+        summary["undecided"] = list(report.undecided)
+    return summary
 
 
 def _by_severity(report: Report) -> Dict[str, int]:
@@ -99,6 +106,8 @@ def text_report(report: Report, title: str = "Security Verdict Discipline") -> s
     else:
         for row in report.rows:
             lines.append(_row_line(row))
+    for line in report.undecided:
+        lines.append(f"Undecided: {line}.")
     for note in report.truncated:
         lines.append(f"Note: {note}.")
     return "\n".join(lines).rstrip() + "\n"
@@ -128,6 +137,12 @@ def markdown_report(report: Report, title: str = "Security Verdict Discipline") 
                 f"| {row.severity} | {row.family or '-'} | {_addr(row.predicate)} | "
                 f"{_addr(row.sink)} | {_cell(row.message)} |"
             )
+        lines.append("")
+    if report.undecided:
+        lines.append(f"## Undecided ({len(report.undecided)})")
+        lines.append("")
+        for line in report.undecided:
+            lines.append(f"- {line}.")
         lines.append("")
     for note in report.truncated:
         lines.append(f"> Note: {note}.")

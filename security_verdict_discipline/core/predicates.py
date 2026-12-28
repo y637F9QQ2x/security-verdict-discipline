@@ -16,7 +16,8 @@ This module is pure data and pure functions; it keeps no mutable state.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from types import MappingProxyType
+from typing import Mapping, Optional, Tuple
 
 from .model import (
     FAMILY_ACCESS_CHECK,
@@ -27,7 +28,18 @@ from .model import (
     FAMILY_TOKEN_QUERY,
 )
 
-__all__ = ("FAMILY_NAMES", "IMPERSONATION_NAMES", "classify_name", "is_impersonation", "normalize")
+__all__ = (
+    "FAMILY_NAMES",
+    "IMPERSONATION_NAMES",
+    "OUT_PARAM_VERDICT_NAMES",
+    "STATE_ACTION_LAYOUT",
+    "VERDICTLESS_STATE_ACTIONS",
+    "classify_name",
+    "is_impersonation",
+    "normalize",
+    "state_action_layout",
+    "verdict_in_out_param",
+)
 
 #: Impersonation and revert APIs, excluded from every family (owned by impersonation-discipline).
 IMPERSONATION_NAMES = frozenset(
@@ -146,6 +158,62 @@ FAMILY_NAMES: Tuple[Tuple[str, frozenset], ...] = (
     (FAMILY_TOKEN_QUERY, _TOKEN_QUERY),
     (FAMILY_STATUS_QUERY, _STATUS_QUERY),
 )
+
+
+#: Predicates whose security verdict is delivered through an out parameter, not the return value:
+#: ``*AccessStatus`` (AccessCheck and NtAccessCheck families), the AUTHZ_ACCESS_REPLY ``Error`` array
+#: (AuthzAccessCheck), ``*pfResult`` / ``*Result`` (PrivilegeCheck, NtPrivilegeCheck), ``*IsMember``
+#: (CheckTokenMembership, CheckTokenMembershipEx, RtlCheckTokenMembershipEx) and
+#: ``pPolicyStatus->dwError`` (CertVerifyCertificateChainPolicy).  Their return value only reports
+#: whether the call ran, so an unused or unbranched return does not show that the verdict is ignored.
+OUT_PARAM_VERDICT_NAMES = frozenset(
+    {
+        "accesscheck",
+        "accesscheckbytype",
+        "accesscheckbytyperesultlist",
+        "accesscheckandauditalarmw",
+        "accesscheckbytyperesultlistandauditalarmw",
+        "ntaccesscheck",
+        "ntaccesscheckbytype",
+        "ntaccesscheckbytyperesultlist",
+        "ntaccesscheckandauditalarm",
+        "authzaccesscheck",
+        "privilegecheck",
+        "ntprivilegecheck",
+        "checktokenmembership",
+        "checktokenmembershipex",
+        "rtlchecktokenmembershipex",
+        "certverifycertificatechainpolicy",
+    }
+)
+
+#: Predicates that also serve as state calls, with where their state action lives: the zero-based
+#: index of the argument that points at the WINTRUST_DATA structure, and the byte offset of its
+#: ``dwStateAction`` field for each pointer size (WinTrust.h: 0x30 with 8-byte pointers, 0x1c with
+#: 4-byte pointers).
+STATE_ACTION_LAYOUT: Mapping[str, Tuple[int, Mapping[int, int]]] = MappingProxyType(
+    {
+        "winverifytrust": (2, MappingProxyType({8: 0x30, 4: 0x1C})),
+        "winverifytrustex": (2, MappingProxyType({8: 0x30, 4: 0x1C})),
+    }
+)
+
+#: ``dwStateAction`` values that make the call a state call with no verdict to check (WinTrust.h):
+#: closing the state data and flushing the cache.  Values 0 (ignore), 1 (verify) and 3 (auto cache)
+#: still verify, so their result is a verdict.
+VERDICTLESS_STATE_ACTIONS: Mapping[int, str] = MappingProxyType(
+    {2: "WTD_STATEACTION_CLOSE", 4: "WTD_STATEACTION_AUTO_CACHE_FLUSH"}
+)
+
+
+def verdict_in_out_param(name: object) -> bool:
+    """Whether ``name`` is a predicate whose verdict is delivered through an out parameter."""
+    return normalize(name) in OUT_PARAM_VERDICT_NAMES
+
+
+def state_action_layout(name: object) -> Optional[Tuple[int, Mapping[int, int]]]:
+    """``(argument index, {pointer size: dwStateAction offset})`` for a state-capable predicate, else None."""
+    return STATE_ACTION_LAYOUT.get(normalize(name))
 
 
 def normalize(name: object) -> str:

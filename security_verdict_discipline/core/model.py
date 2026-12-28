@@ -39,6 +39,7 @@ __all__ = (
     "MAX_REACH",
     "MAX_ROWS",
     "MAX_SITES",
+    "MAX_STATE_ACTION",
     "MAX_TOTAL_REACH",
     "MAX_WORK",
     "RETURN_BRANCHED",
@@ -144,6 +145,8 @@ MAX_ROWS = 1 << 16
 """Most verdict rows one report holds; beyond this it keeps the most severe and says 'at least N'."""
 MAX_LABEL = 256
 """Longest callee label accepted from outside."""
+MAX_STATE_ACTION = (1 << 32) - 1
+"""A ``dwStateAction`` value is a 32-bit DWORD."""
 MAX_MESSAGE = 4096
 """Longest verdict-row message."""
 MAX_NOTES = 1 << 8
@@ -231,6 +234,16 @@ class Site:
     use reaches a branch condition, and whether the handling could be determined at all.
     ``label`` is an optional human-readable name of the callee.  The return facts are ignored
     for a sink.
+
+    Optional facts about where the result goes and what the call is (each defaults to the 1.0.1
+    reading, so a caller that does not supply them gets the same verdict as before):
+    ``return_to_caller`` - the result, or a value computed from it, is returned to the caller
+    (a ``return`` or a tail call), so the caller enforces it; ``passed_to_callee`` - the result is
+    passed as an argument to another call; ``out_param_verdict`` - the callee delivers its verdict
+    through an out parameter, so its return value only reports whether the call ran;
+    ``takes_state_action`` - the callee can be a state call that has no verdict (WinVerifyTrust);
+    ``state_action`` - for such a callee, the proven ``dwStateAction`` value, or ``None`` when it
+    was not proven.
     """
 
     kind: str
@@ -240,6 +253,11 @@ class Site:
     return_branched: bool = True
     return_known: bool = True
     label: str = ""
+    return_to_caller: bool = False
+    passed_to_callee: bool = False
+    out_param_verdict: bool = False
+    takes_state_action: bool = False
+    state_action: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.kind not in SITE_KINDS:
@@ -251,6 +269,10 @@ class Site:
         _check_bool(self.return_branched, "return_branched")
         _check_bool(self.return_known, "return_known")
         object.__setattr__(self, "label", _check_label(self.label))
+        for name in ("return_to_caller", "passed_to_callee", "out_param_verdict", "takes_state_action"):
+            _check_bool(getattr(self, name), name)
+        if self.state_action is not None and not (is_int(self.state_action) and 0 <= self.state_action <= MAX_STATE_ACTION):
+            raise ValueError(f"state_action must be None or an integer from 0 to {MAX_STATE_ACTION}")
 
 
 @dataclass(frozen=True)
@@ -356,6 +378,11 @@ class Report:
     verdict rows dropped) is never ``clean`` even when it reported zero rows, so a consumer that
     keys on ``clean`` to mean 'safe' is not misled by an incomplete verdict; inspect
     :attr:`truncated` for why it is a lower bound.
+
+    ``undecided`` holds one line per predicate whose handling the facts cannot settle (each line
+    says ``undecided, because ...``), for example a predicate that delivers its verdict through an
+    out parameter.  Such a predicate yields no row, and a report with an undecided line is not
+    ``clean`` either.
     """
 
     rows: Tuple[VerdictRow, ...] = ()
@@ -365,6 +392,7 @@ class Report:
     deny_reach_count: int = 0
     truncated: Tuple[str, ...] = ()
     clean: bool = False
+    undecided: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.rows, tuple) or not all(isinstance(r, VerdictRow) for r in self.rows):
@@ -375,6 +403,8 @@ class Report:
                 raise ValueError(f"{name} must be a non-negative integer")
         if not isinstance(self.truncated, tuple) or not all(isinstance(t, str) for t in self.truncated):
             raise TypeError("truncated must be a tuple of str")
+        if not isinstance(self.undecided, tuple) or not all(isinstance(t, str) for t in self.undecided):
+            raise TypeError("undecided must be a tuple of str")
         if not is_bool(self.clean):
             raise TypeError("clean must be a bool")
 
@@ -388,9 +418,19 @@ class Report:
 
 # --------------------------------------------------------------------------- parsing
 
-_SITE_FIELDS = frozenset(
-    {"kind", "addr", "family", "return_used", "return_branched", "return_known", "label"}
+_SITE_OPTIONAL = (
+    "family",
+    "return_used",
+    "return_branched",
+    "return_known",
+    "label",
+    "return_to_caller",
+    "passed_to_callee",
+    "out_param_verdict",
+    "takes_state_action",
+    "state_action",
 )
+_SITE_FIELDS = frozenset(("kind", "addr") + _SITE_OPTIONAL)
 _DENY_FIELDS = frozenset({"predicate", "reaches"})
 _HANDLER_FIELDS = frozenset({"sites", "dominance", "deny_reach", "truncated"})
 
@@ -420,7 +460,7 @@ def _parse_site(raw: object, where: str) -> Site:
     if "addr" not in data:
         raise ParseError("missing 'addr'", where)
     kwargs = {"kind": data["kind"], "addr": data["addr"]}
-    for name in ("family", "return_used", "return_branched", "return_known", "label"):
+    for name in _SITE_OPTIONAL:
         if name in data:
             kwargs[name] = data[name]
     try:

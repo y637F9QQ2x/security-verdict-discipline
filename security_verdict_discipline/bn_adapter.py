@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import binaryninja as bn
 
 from .core.model import FAMILY_UNKNOWN, KIND_PREDICATE, KIND_SINK
-from .core.predicates import classify_name
+from .core.predicates import classify_name, state_action_layout, verdict_in_out_param
 
 __all__ = [
     "LOGGER_NAME",
@@ -107,6 +107,14 @@ _CONTROL_OPS = ("HLIL_IF", "HLIL_WHILE", "HLIL_DO_WHILE", "HLIL_FOR", "HLIL_SWIT
 def _op_name(node: Any) -> str:
     try:
         return node.operation.name
+    except Exception:
+        return ""
+
+
+def _value_type(value: Any) -> str:
+    """The ``RegisterValueType`` name of a Binary Ninja dataflow value, or "" when it has none."""
+    try:
+        return str(value.type.name)
     except Exception:
         return ""
 
@@ -257,13 +265,17 @@ def _slot(parent: Any, child: Any) -> str:
 class _Walker:
     """Collects sites, dominance edges among them, and deny-path gating facts."""
 
-    def __init__(self, bv: Any, should_cancel: Optional[Callable[[], bool]] = None) -> None:
+    def __init__(self, bv: Any, should_cancel: Optional[Callable[[], bool]] = None, func: Any = None) -> None:
         self.bv = bv
+        self.func = func
         self.should_cancel = should_cancel
         self.sites: Dict[int, Dict[str, Any]] = {}
         self.pred_dest_var: Dict[int, Optional[Tuple[int, int, int]]] = {}
         self.dominance: List[Tuple[int, int]] = []
         self.if_condition_vars: Set[Tuple[int, int, int]] = set()
+        #: Variables a ``return`` hands back to the caller, and variables passed as a call argument.
+        self.return_vars: Set[Tuple[int, int, int]] = set()
+        self.argument_vars: Set[Tuple[int, int, int]] = set()
         self.weak_vars: Set[Tuple[int, int, int]] = set()
         self.weak_calls: Set[int] = set()
         #: Call addresses inside the arms of the weakly gating ``if``, keyed by what it tests.  A
@@ -294,13 +306,27 @@ class _Walker:
         return False
 
     def collect_if_vars(self, node: Any, depth: int = 0) -> None:
-        """Gather the variables any ``if`` tests, so return branches can be classified later."""
+        """Gather the variables any ``if`` tests, so return branches can be classified later.
+
+        The same pass records the variables a ``return`` hands back to the caller and the
+        variables passed as an argument to a call, so a predicate result bound to such a variable
+        reads as returned or passed on rather than as stored and dropped.
+        """
         if node is None or self.over_budget() or self.too_deep(depth):
             return
         self.nodes += 1
-        if _op_name(node) == "HLIL_IF":
+        op = _op_name(node)
+        if op == "HLIL_IF":
             for var in _vars_in(_first(node, "condition"), walker=self):
                 self.if_condition_vars.add(var)
+        elif op == "HLIL_RET":
+            for role, child in _children(node):
+                if role == "src":
+                    self.return_vars.update(_vars_in(child, walker=self))
+        elif op in _CALL_OPS:
+            for role, child in _children(node):
+                if role == "params":
+                    self.argument_vars.update(_vars_in(child, walker=self))
         for _role, child in _children(node):
             self.collect_if_vars(child, depth + 1)
 
@@ -383,28 +409,72 @@ class _Walker:
         kind, family = classified
         site: Dict[str, Any] = {"kind": kind, "addr": addr, "family": family, "label": str(name or "")[:200]}
         if kind == KIND_PREDICATE:
-            used, branched = self._return_facts(node)
+            used, branched, to_caller, passed = self._return_facts(node)
             site["return_used"] = used
             site["return_branched"] = branched
             site["return_known"] = True
+            site["return_to_caller"] = to_caller
+            site["passed_to_callee"] = passed
+            site["out_param_verdict"] = verdict_in_out_param(name)
+            layout = state_action_layout(name)
+            if layout is not None:
+                site["takes_state_action"] = True
+                value = self._state_action(addr, layout)
+                if value is not None:
+                    site["state_action"] = value
             self.pred_dest_var[addr] = _assigned_var(getattr(node, "parent", None))
         self.sites.setdefault(addr, site)
 
-    def _return_facts(self, node: Any) -> Tuple[bool, bool]:
-        """Whether a predicate call's result is used, and whether a use reaches a branch.
+    def _state_action(self, addr: int, layout: Tuple[int, Any]) -> Optional[int]:
+        """The ``dwStateAction`` a state-capable predicate at ``addr`` is called with, or None.
+
+        Binary Ninja's dataflow supplies it: the structure argument must be a known stack-frame
+        offset and the 32-bit stack slot at that offset plus the field offset must hold a constant
+        at the call.  Anything else (a heap or caller-built structure, a value that differs by
+        path, an unknown pointer size) is not proven and yields None, so the core keeps the call a
+        possible check and says the role is undecided.
+        """
+        func = self.func
+        if func is None:
+            return None
+        index, offsets = layout
+        try:
+            size = int(getattr(getattr(func, "arch", None), "address_size", 0) or 0)
+            offset = offsets.get(size)
+            if offset is None:
+                return None
+            pointer = func.get_parameter_at(addr, None, index)
+            if _value_type(pointer) != "StackFrameOffset":
+                return None
+            content = func.get_stack_contents_at(addr, int(pointer.value) + offset, 4)
+            if _value_type(content) not in ("ConstantValue", "ConstantPointerValue"):
+                return None
+            return int(content.value) & 0xFFFFFFFF
+        except Exception:  # a dataflow query that fails proves nothing; never guess
+            return None
+
+    def _return_facts(self, node: Any) -> Tuple[bool, bool, bool, bool]:
+        """Whether a predicate call's result is used, reaches a branch, goes to the caller, is passed on.
 
         The climb from the call stops at its statement boundary: an enclosing ``if`` whose arm
         merely contains the statement does not test the result.  The result is branched only
         when the call sits inside the condition operand of an ``if``, loop or ``switch``, or is
         stored in a variable an ``if`` tests.  A call that is itself a statement (a child of a
-        block, an arm or a loop body) has its result discarded.
+        block, an arm or a loop body) has its result discarded, except a tail call, whose result
+        is the caller's.  The result goes to the caller when the call is a tail call, sits inside
+        a ``return`` operand, or is stored in a variable a ``return`` reads; it is passed on when
+        it sits inside another call's arguments or is stored in a variable passed to a call.
         """
         parent = getattr(node, "parent", None)
         used = parent is not None and _slot(parent, node) != "statement"
         branched = False
+        to_caller = _op_name(node) == "HLIL_TAILCALL"
+        passed = False
         dest_var = _assigned_var(parent)
-        if dest_var is not None and dest_var in self.if_condition_vars:
-            branched = True
+        if dest_var is not None:
+            branched = dest_var in self.if_condition_vars
+            to_caller = to_caller or dest_var in self.return_vars
+            passed = dest_var in self.argument_vars
         child, ancestor = node, parent
         depth = 0
         while ancestor is not None and depth <= MAX_DEPTH:
@@ -414,9 +484,15 @@ class _Walker:
                 break
             if slot == "statement":
                 break
+            op = _op_name(ancestor)
+            if op == "HLIL_RET":
+                to_caller = True
+            elif op in _CALL_OPS:
+                passed = True
+                to_caller = to_caller or op == "HLIL_TAILCALL"
             child, ancestor = ancestor, getattr(ancestor, "parent", None)
             depth += 1
-        return (used or branched, branched)
+        return (used or branched, branched, to_caller, passed)
 
     def dominance_walk(self, node: Any, doms: Tuple[int, ...], depth: int = 0) -> Tuple[int, ...]:
         """Record dominance edges among sites; return the sites that always execute in ``node``."""
@@ -499,7 +575,7 @@ def build_handler(func: Any, bv: Any, should_cancel: Optional[Callable[[], bool]
     keeps in the report so the verdict reads as a lower bound and is never ``clean``.
     """
     root = _hlil_root(func)
-    walker = _Walker(bv, should_cancel)
+    walker = _Walker(bv, should_cancel, func)
     if root is None:
         return {"sites": [], "dominance": [], "deny_reach": []}
     walker.collect_if_vars(root)

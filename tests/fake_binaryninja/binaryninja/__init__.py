@@ -608,6 +608,28 @@ def _walk(node: Any):
 # --------------------------------------------------------------------------- functions and views
 
 
+class RegisterValueType(enum.IntEnum):
+    UndeterminedValue = 0
+    EntryValue = 1
+    ConstantValue = 2
+    ConstantPointerValue = 3
+    ExternalPointerValue = 4
+    StackFrameOffset = 5
+
+
+class RegisterValue:
+    """A dataflow value: ``type`` and ``value`` as in ``binaryninja.variable.RegisterValue``."""
+
+    def __init__(self, value: int = 0, type: RegisterValueType = RegisterValueType.UndeterminedValue) -> None:
+        self.value = value
+        self.type = type
+
+
+class Architecture:
+    def __init__(self, address_size: int = 8) -> None:
+        self.address_size = address_size
+
+
 class Function:
     def __init__(self, view: "BinaryView", start: int = 0x1000, name: str = "sub",
                  hlil: Optional[HighLevelILFunction] = None) -> None:
@@ -615,6 +637,17 @@ class Function:
         self._start = start
         self._name = name
         self._hlil = hlil if hlil is not None else HighLevelILFunction(source_func=self)
+        self.arch = Architecture(8)
+        #: Test hooks for the dataflow queries: ``(addr, index) -> RegisterValue`` and
+        #: ``(addr, offset, size) -> RegisterValue``; anything missing is undetermined.
+        self.parameter_values: Dict[Tuple[int, int], RegisterValue] = {}
+        self.stack_values: Dict[Tuple[int, int, int], RegisterValue] = {}
+
+    def get_parameter_at(self, addr: int, func_type: Any, i: int, arch: Any = None) -> RegisterValue:
+        return self.parameter_values.get((addr, i), RegisterValue())
+
+    def get_stack_contents_at(self, addr: int, offset: int, size: int, arch: Any = None) -> RegisterValue:
+        return self.stack_values.get((addr, offset, size), RegisterValue())
 
     @property
     def view(self) -> "BinaryView":

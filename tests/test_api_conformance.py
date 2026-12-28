@@ -101,6 +101,12 @@ SIGNATURES = [
     ("function.py", "Function", "name", None),
     ("function.py", "Function", "start", None),
     ("function.py", "Function", "hlil", None),
+    ("function.py", "Function", "arch", None),
+    ("function.py", "Function", "get_parameter_at", ["addr", "func_type", "i"]),
+    ("function.py", "Function", "get_stack_contents_at", ["addr", "offset", "size"]),
+    ("architecture.py", "Architecture", "address_size", None),
+    ("variable.py", "RegisterValue", "value", None),
+    ("variable.py", "RegisterValue", "type", None),
     ("interaction.py", None, "show_message_box", ["title", "text"]),
 ]
 
@@ -124,7 +130,8 @@ def _enum_names(class_name):
 
 @pytest.mark.parametrize(
     "class_name",
-    ["HighLevelILOperation", "VariableSourceType", "MessageBoxButtonSet", "MessageBoxIcon", "MessageBoxButtonResult"],
+    ["HighLevelILOperation", "VariableSourceType", "MessageBoxButtonSet", "MessageBoxIcon", "MessageBoxButtonResult",
+     "RegisterValueType"],
 )
 def test_fake_enum_members_exist_in_the_real_api(class_name):
     real = _enum_names(class_name)
